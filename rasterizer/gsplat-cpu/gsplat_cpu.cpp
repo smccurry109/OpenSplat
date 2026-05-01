@@ -6,10 +6,27 @@
 #include "bindings.h"
 #include "../gsplat/config.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <iostream>
-#include <cmath>
+#include <numeric>
+#include <thread>
 #include <tuple>
+#include <vector>
+
+#ifndef OPENSPLAT_CPU_TILE_SIZE
+#define OPENSPLAT_CPU_TILE_SIZE 16
+#endif
+
+#ifndef OPENSPLAT_CPU_NUM_THREADS
+#define OPENSPLAT_CPU_NUM_THREADS 4
+#endif
+
+#ifndef OPENSPLAT_CPU_USE_TILED_RASTERIZER
+#define OPENSPLAT_CPU_USE_TILED_RASTERIZER 1
+#endif
 
 using namespace torch::indexing;
 
@@ -152,17 +169,10 @@ std::tuple<
     float *pDepths = static_cast<float *>(camDepths.data_ptr());
     std::vector<int32_t> *px2gid = new std::vector<int32_t>[width * height];
 
-    std::vector< size_t > gIndices( numPoints );
-    std::iota( gIndices.begin(), gIndices.end(), 0 );
-    std::sort(gIndices.begin(), gIndices.end(), [&pDepths](int a, int b){
-        return pDepths[a] < pDepths[b];
-    });
-
     torch::Device device = xys.device();
 
     torch::Tensor outImg = torch::zeros({height, width, channels}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
     torch::Tensor finalTs = torch::ones({height, width}, torch::TensorOptions().dtype(torch::kFloat32).device(device));   
-    torch::Tensor done = torch::zeros({height, width}, torch::TensorOptions().dtype(torch::kBool).device(device));   
 
     torch::Tensor sqCov2dX = 3.0f * torch::sqrt(cov2d.index({"...", 0, 0}));
     torch::Tensor sqCov2dY = 3.0f * torch::sqrt(cov2d.index({"...", 1, 1}));
@@ -175,7 +185,6 @@ std::tuple<
 
     float *pOutImg = static_cast<float *>(outImg.data_ptr());
     float *pFinalTs = static_cast<float *>(finalTs.data_ptr());
-    bool *pDone = static_cast<bool *>(done.data_ptr());
 
     float *pColors = static_cast<float *>(colors.data_ptr());
     
@@ -184,6 +193,155 @@ std::tuple<
     float bgZ = background[2].item<float>();
 
     const float alphaThresh = 1.0f / 255.0f;
+
+#if OPENSPLAT_CPU_USE_TILED_RASTERIZER
+    constexpr int TILE_SIZE = OPENSPLAT_CPU_TILE_SIZE;
+    constexpr int NUM_WORKERS = OPENSPLAT_CPU_NUM_THREADS;
+    static_assert(TILE_SIZE > 0, "OPENSPLAT_CPU_TILE_SIZE must be positive");
+    static_assert(NUM_WORKERS > 0, "OPENSPLAT_CPU_NUM_THREADS must be positive");
+
+    const int numTilesX = (width + TILE_SIZE - 1) / TILE_SIZE;
+    const int numTilesY = (height + TILE_SIZE - 1) / TILE_SIZE;
+    const int numTiles = numTilesX * numTilesY;
+
+    std::vector<std::vector<int32_t>> tileBins(numTiles);
+    for (int32_t gaussianId = 0; gaussianId < numPoints; gaussianId++){
+        float gX = pCenters[gaussianId * 2 + 0];
+        float gY = pCenters[gaussianId * 2 + 1];
+
+        float sqx = pSqCov2dX[gaussianId];
+        float sqy = pSqCov2dY[gaussianId];
+
+        int minx = (std::max)(0, static_cast<int>(std::floor(gY - sqy)) - 2);
+        int maxx = (std::min)(height, static_cast<int>(std::ceil(gY + sqy)) + 2);
+        int miny = (std::max)(0, static_cast<int>(std::floor(gX - sqx)) - 2);
+        int maxy = (std::min)(width, static_cast<int>(std::ceil(gX + sqx)) + 2);
+
+        if (minx >= maxx || miny >= maxy) continue;
+
+        int tileMinY = minx / TILE_SIZE;
+        int tileMaxY = (maxx - 1) / TILE_SIZE;
+        int tileMinX = miny / TILE_SIZE;
+        int tileMaxX = (maxy - 1) / TILE_SIZE;
+
+        for (int tileY = tileMinY; tileY <= tileMaxY; tileY++){
+            int tileRowOffset = tileY * numTilesX;
+            for (int tileX = tileMinX; tileX <= tileMaxX; tileX++){
+                tileBins[tileRowOffset + tileX].push_back(gaussianId);
+            }
+        }
+    }
+
+    for (std::vector<int32_t> &tileBin : tileBins){
+        std::sort(tileBin.begin(), tileBin.end(), [pDepths](int32_t a, int32_t b){
+            return pDepths[a] < pDepths[b];
+        });
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(NUM_WORKERS);
+
+    for (int workerId = 0; workerId < NUM_WORKERS; workerId++){
+        workers.emplace_back([=, &tileBins, &px2gid](){
+            for (int tileId = workerId; tileId < numTiles; tileId += NUM_WORKERS){
+                int tileY = tileId / numTilesX;
+                int tileX = tileId % numTilesX;
+
+                int tileMinX = tileX * TILE_SIZE;
+                int tileMaxX = (std::min)(width, tileMinX + TILE_SIZE);
+                int tileMinY = tileY * TILE_SIZE;
+                int tileMaxY = (std::min)(height, tileMinY + TILE_SIZE);
+                int tileWidth = tileMaxX - tileMinX;
+                int tileHeight = tileMaxY - tileMinY;
+
+                std::vector<unsigned char> done(tileWidth * tileHeight, 0);
+                const std::vector<int32_t> &tileBin = tileBins[tileId];
+
+                for (const int32_t gaussianId : tileBin){
+                    float A = pConics[gaussianId * 3 + 0];
+                    float B = pConics[gaussianId * 3 + 1];
+                    float C = pConics[gaussianId * 3 + 2];
+
+                    float gX = pCenters[gaussianId * 2 + 0];
+                    float gY = pCenters[gaussianId * 2 + 1];
+
+                    float sqx = pSqCov2dX[gaussianId];
+                    float sqy = pSqCov2dY[gaussianId];
+
+                    int minx = (std::max)(tileMinY, (std::max)(0, static_cast<int>(std::floor(gY - sqy)) - 2));
+                    int maxx = (std::min)(tileMaxY, (std::min)(height, static_cast<int>(std::ceil(gY + sqy)) + 2));
+                    int miny = (std::max)(tileMinX, (std::max)(0, static_cast<int>(std::floor(gX - sqx)) - 2));
+                    int maxy = (std::min)(tileMaxX, (std::min)(width, static_cast<int>(std::ceil(gX + sqx)) + 2));
+
+                    if (minx >= maxx || miny >= maxy) continue;
+
+                    for (int i = minx; i < maxx; i++){
+                        const size_t tileRowOffset = static_cast<size_t>(i - tileMinY) * tileWidth;
+                        for (int j = miny; j < maxy; j++){
+                            const size_t localPixIdx = tileRowOffset + (j - tileMinX);
+                            if (done[localPixIdx]) continue;
+
+                            const size_t pixIdx = static_cast<size_t>(i) * width + j;
+
+                            float xCam = gX - j;
+                            float yCam = gY - i;
+                            float sigma = (
+                                0.5f
+                                * (A * xCam * xCam + C * yCam * yCam)
+                                + B * xCam * yCam
+                            );
+
+                            if (sigma < 0.0f) continue;
+                            float alpha = (std::min)(0.999f, (pOpacities[gaussianId] * std::exp(-sigma)));
+                            if (alpha < alphaThresh) continue;
+
+                            float T = pFinalTs[pixIdx];
+                            float nextT = T * (1.0f - alpha);
+                            if (nextT <= 1e-4f) {
+                                done[localPixIdx] = 1;
+                                continue;
+                            }
+
+                            float vis = alpha * T;
+
+                            pOutImg[pixIdx * 3 + 0] += vis * pColors[gaussianId * 3 + 0];
+                            pOutImg[pixIdx * 3 + 1] += vis * pColors[gaussianId * 3 + 1];
+                            pOutImg[pixIdx * 3 + 2] += vis * pColors[gaussianId * 3 + 2];
+
+                            pFinalTs[pixIdx] = nextT;
+                            px2gid[pixIdx].push_back(gaussianId);
+                        }
+                    }
+                }
+
+                for (int i = tileMinY; i < tileMaxY; i++){
+                    for (int j = tileMinX; j < tileMaxX; j++){
+                        const size_t pixIdx = static_cast<size_t>(i) * width + j;
+                        float T = pFinalTs[pixIdx];
+
+                        pOutImg[pixIdx * 3 + 0] += T * bgX;
+                        pOutImg[pixIdx * 3 + 1] += T * bgY;
+                        pOutImg[pixIdx * 3 + 2] += T * bgZ;
+
+                        std::reverse(px2gid[pixIdx].begin(), px2gid[pixIdx].end());
+                    }
+                }
+            }
+        });
+    }
+
+    for (std::thread &worker : workers){
+        worker.join();
+    }
+#else
+    std::vector<size_t> gIndices(numPoints);
+    std::iota(gIndices.begin(), gIndices.end(), 0);
+    std::sort(gIndices.begin(), gIndices.end(), [pDepths](size_t a, size_t b){
+        return pDepths[a] < pDepths[b];
+    });
+
+    torch::Tensor done = torch::zeros({height, width}, torch::TensorOptions().dtype(torch::kBool).device(device));
+    bool *pDone = static_cast<bool *>(done.data_ptr());
 
     for (int idx = 0; idx < numPoints; idx++){
         int32_t gaussianId = gIndices[idx];
@@ -252,6 +410,7 @@ std::tuple<
             std::reverse(px2gid[pixIdx].begin(), px2gid[pixIdx].end());
         }
     }
+#endif
 
     return std::make_tuple(outImg, finalTs, px2gid);
 }
